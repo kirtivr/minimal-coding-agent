@@ -312,6 +312,79 @@ class TestLoggingConfig(unittest.TestCase):
             content = f.read()
         self.assertIn("🔧 read_file", content)
 
+# ---------------------------------------------------------------------------
+# process_tool_calls malformed payload handling
+# ---------------------------------------------------------------------------
+
+
+class TestProcessToolCallsEdges(unittest.TestCase):
+    """process_tool_calls should skip malformed payloads without crashing."""
+
+    def test_skips_malformed_payloads(self):
+        # Missing "function" key
+        result = process_tool_calls([{"id": "call_1"}])
+        self.assertEqual(result, [])
+
+        # Missing "name" inside "function"
+        result = process_tool_calls([{
+            "id": "call_2",
+            "function": {},
+        }])
+        self.assertEqual(result, [])
+
+        # Missing "id" key
+        result = process_tool_calls([{
+            "function": {"name": "read_file", "arguments": "{}"},
+        }])
+        self.assertEqual(result, [])
+
+        # Well-formed payload still produces a result
+        with unittest.mock.patch("agent.dispatch", return_value="ok"):
+            result = process_tool_calls([{
+                "id": "call_3",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_3")
+        self.assertEqual(result[0]["content"], "ok")
+
+
+# ---------------------------------------------------------------------------
+# process_tool_calls malformed payload handling
+# ---------------------------------------------------------------------------
+
+class TestProcessToolCallsMalformed(unittest.TestCase):
+    """process_tool_calls should skip malformed payloads without crashing."""
+
+    def test_missing_function_key(self):
+        result = process_tool_calls([{"id": "call_1"}])
+        self.assertEqual(result, [])
+
+    def test_missing_name_key(self):
+        result = process_tool_calls([{
+            "id": "call_1",
+            "function": {},
+        }])
+        self.assertEqual(result, [])
+
+    def test_missing_id_key(self):
+        result = process_tool_calls([{
+            "function": {"name": "read_file", "arguments": "{}"},
+        }])
+        self.assertEqual(result, [])
+
+    def test_well_formed_still_works(self):
+        with unittest.mock.patch("agent.dispatch", return_value="ok"):
+            result = process_tool_calls([{
+                "id": "call_1",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_1")
+        self.assertEqual(result[0]["content"], "ok")
+
+
+
 
 # ---------------------------------------------------------------------------
 # Config / dotenv
