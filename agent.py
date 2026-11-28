@@ -124,17 +124,27 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
     return data
 
 
+def _parse_tool_call(tc: dict) -> tuple:
+    """Safely extract and validate name, call_id, and arguments from a tool call payload.
+
+    Returns (name, call_id, args) for valid payloads, or (None, None, None) for malformed ones.
+    """
+    func = tc.get("function") or {}
+    name = func.get("name")
+    call_id = tc.get("id")
+    if not name or not call_id:
+        LOGGER.warning("Skipping malformed tool call payload: %s", tc)
+        return None, None, None
+    args = func.get("arguments", "{}")
+    return name, call_id, args
+
 def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
-        func = tc.get("function") or {}
-        name = func.get("name")
-        call_id = tc.get("id")
-        if not name or not call_id:
-            LOGGER.warning("Skipping malformed tool call payload: %s", tc)
+        name, call_id, args = _parse_tool_call(tc)
+        if name is None:
             continue
-        args = func.get("arguments", "{}")
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
