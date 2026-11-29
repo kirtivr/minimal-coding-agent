@@ -124,24 +124,36 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
     return data
 
 
+def _parse_tool_call(tc):
+    """Return validated (call_id, name, args), or None for a malformed call.
+
+    Omitted arguments default to '{}'; strings are returned unchanged without
+    JSON parsing. This helper does not log, dispatch, or mutate the input.
+    """
+    if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+        return None
+    function = tc["function"]
+    call_id = tc.get("id")
+    name = function.get("name")
+    args = function.get("arguments", "{}")
+    if (
+        not isinstance(call_id, str) or not call_id
+        or not isinstance(name, str) or not name
+        or not isinstance(args, str)
+    ):
+        return None
+    return call_id, name, args
+
+
 def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
-        if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+        parsed = _parse_tool_call(tc)
+        if parsed is None:
             LOGGER.warning("Skipping malformed tool call.")
             continue
-        function = tc["function"]
-        call_id = tc.get("id")
-        name = function.get("name")
-        args = function.get("arguments", "{}")
-        if (
-            not isinstance(call_id, str) or not call_id
-            or not isinstance(name, str) or not name
-            or not isinstance(args, str)
-        ):
-            LOGGER.warning("Skipping malformed tool call.")
-            continue
+        call_id, name, args = parsed
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({

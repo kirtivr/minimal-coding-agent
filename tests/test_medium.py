@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sandbox import run_command
 from tools import dispatch
-from agent import load_dotenv, get_config, setup_logging, LOGGER, process_tool_calls
+from agent import load_dotenv, get_config, setup_logging, LOGGER, process_tool_calls, _parse_tool_call
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +45,69 @@ class TestDispatchErrors(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestProcessToolCalls(unittest.TestCase):
+
+    def test_parse_malformed_calls_has_no_side_effects(self):
+        malformed_calls = [
+            None, [], "not a tool call", 42, {},
+            {"id": "call_1"},
+            {"id": "call_1", "function": {}},
+            {"function": {"name": "write_file", "arguments": "{}"}},
+        ]
+        for value in (None, [], "invalid", 42, False):
+            malformed_calls.append({"id": "call_1", "function": value})
+        for value in ("", None, 42, False, [], {}):
+            malformed_calls.append({"id": value, "function": {"name": "write_file"}})
+            malformed_calls.append({"id": "call_1", "function": {"name": value}})
+        for value in (None, 42, False, [], {}):
+            malformed_calls.append({
+                "id": "call_1",
+                "function": {"name": "write_file", "arguments": value},
+            })
+
+        for index, tool_call in enumerate(malformed_calls):
+            with self.subTest(case=index):
+                original = json.dumps(tool_call)
+                with patch("agent.LOGGER") as mock_logger, patch("agent.dispatch") as mock_dispatch:
+                    self.assertIsNone(_parse_tool_call(tool_call))
+                self.assertEqual(mock_logger.mock_calls, [])
+                mock_dispatch.assert_not_called()
+                self.assertEqual(json.dumps(tool_call), original)
+
+    def test_parse_valid_calls_preserves_fields_without_side_effects(self):
+        cases = [
+            ({"id": "call_1", "function": {"name": "read_file"}},
+             ("call_1", "read_file", "{}")),
+            ({"id": "call_2", "function": {"name": "read_file", "arguments": ""}},
+             ("call_2", "read_file", "")),
+            ({"id": "call_3", "function": {"name": "read_file", "arguments": "not json"}},
+             ("call_3", "read_file", "not json")),
+            ({"id": "call_4", "function": {"name": "unknown_tool", "arguments": "{}"}},
+             ("call_4", "unknown_tool", "{}")),
+            ({"id": " call_5 ", "function": {"name": " read_file ", "arguments": " {} "}},
+             (" call_5 ", " read_file ", " {} ")),
+        ]
+        for tool_call, expected in cases:
+            with self.subTest(expected=expected):
+                original = json.dumps(tool_call)
+                with patch("agent.LOGGER") as mock_logger, patch("agent.dispatch") as mock_dispatch:
+                    self.assertEqual(_parse_tool_call(tool_call), expected)
+                self.assertEqual(mock_logger.mock_calls, [])
+                mock_dispatch.assert_not_called()
+                self.assertEqual(json.dumps(tool_call), original)
+
+    def test_dispatch_exception_propagates_without_malformed_warning(self):
+        arguments = ' {"path": "sample.txt"} '
+        tool_call = {
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": arguments},
+        }
+        error = RuntimeError("sentinel dispatch failure")
+        with patch("agent.LOGGER") as mock_logger, patch("agent.dispatch", side_effect=error) as mock_dispatch:
+            with self.assertRaises(RuntimeError) as raised:
+                process_tool_calls([tool_call])
+        self.assertIs(raised.exception, error)
+        mock_dispatch.assert_called_once_with("read_file", arguments)
+        mock_logger.warning.assert_not_called()
 
     def test_malformed_calls_warn_without_dispatch(self):
         malformed_calls = [
