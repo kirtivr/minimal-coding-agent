@@ -6,6 +6,7 @@ import sys
 import tempfile
 import shutil
 import unittest
+from unittest.mock import call, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -37,6 +38,71 @@ class TestDispatchErrors(unittest.TestCase):
     def test_extra_args_ignored(self):
         result = dispatch("list_directory", json.dumps({"path": ".", "extra": "ignored"}))
         self.assertIn("agent.py", result)
+
+
+# ---------------------------------------------------------------------------
+# Tool-call payload validation
+# ---------------------------------------------------------------------------
+
+class TestProcessToolCalls(unittest.TestCase):
+
+    def test_malformed_calls_warn_without_dispatch(self):
+        malformed_calls = [
+            None,
+            [],
+            "not a tool call",
+            42,
+            {},
+            {"id": "call_1"},
+            {"id": "call_1", "function": {}},
+            {"function": {"name": "write_file", "arguments": "{}"}},
+        ]
+        for value in (None, [], "invalid", 42, False):
+            malformed_calls.append({"id": "call_1", "function": value})
+        for value in ("", None, 42, False, [], {}):
+            malformed_calls.append({"id": value, "function": {"name": "write_file"}})
+            malformed_calls.append({"id": "call_1", "function": {"name": value}})
+        for value in (None, 42, False, [], {}):
+            malformed_calls.append({
+                "id": "call_1",
+                "function": {"name": "write_file", "arguments": value},
+            })
+
+        for index, tool_call in enumerate(malformed_calls):
+            with self.subTest(case=index):
+                with patch("agent.dispatch") as mock_dispatch:
+                    with self.assertLogs(LOGGER, level="WARNING") as logs:
+                        result = process_tool_calls([tool_call])
+                self.assertEqual(result, [])
+                mock_dispatch.assert_not_called()
+                self.assertEqual(len(logs.records), 1)
+                self.assertEqual(logs.records[0].levelname, "WARNING")
+                self.assertEqual(logs.records[0].getMessage(), "Skipping malformed tool call.")
+
+    def test_mixed_batch_preserves_valid_calls_and_arguments(self):
+        arguments = '{"path": "sample.txt"}'
+        tool_calls = [
+            {"id": "first", "function": {"name": "list_directory"}},
+            {"function": {"name": "write_file", "arguments": "{}"}},
+            {"id": "second", "function": {"name": "read_file", "arguments": arguments}},
+            {"id": "malformed", "function": None},
+            {"id": "third", "function": {"name": "unknown_tool", "arguments": "not json"}},
+        ]
+        with patch("agent.dispatch", side_effect=["first output", "second output", "third output"]) as mock_dispatch:
+            with self.assertLogs(LOGGER, level="WARNING") as logs:
+                result = process_tool_calls(tool_calls)
+
+        self.assertEqual(mock_dispatch.call_args_list, [
+            call("list_directory", "{}"),
+            call("read_file", arguments),
+            call("unknown_tool", "not json"),
+        ])
+        self.assertEqual(result, [
+            {"role": "tool", "tool_call_id": "first", "content": "first output"},
+            {"role": "tool", "tool_call_id": "second", "content": "second output"},
+            {"role": "tool", "tool_call_id": "third", "content": "third output"},
+        ])
+        self.assertEqual(len(logs.records), 2)
 
 
 # ---------------------------------------------------------------------------

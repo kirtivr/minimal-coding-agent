@@ -128,13 +128,25 @@ def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
+        if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+            LOGGER.warning("Skipping malformed tool call.")
+            continue
+        function = tc["function"]
+        call_id = tc.get("id")
+        name = function.get("name")
+        args = function.get("arguments", "{}")
+        if (
+            not isinstance(call_id, str) or not call_id
+            or not isinstance(name, str) or not name
+            or not isinstance(args, str)
+        ):
+            LOGGER.warning("Skipping malformed tool call.")
+            continue
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
             "role": "tool",
-            "tool_call_id": tc["id"],
+            "tool_call_id": call_id,
             "content": output,
         })
     return results
