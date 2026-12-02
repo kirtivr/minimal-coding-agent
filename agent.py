@@ -124,17 +124,33 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
     return data
 
 
+def _extract_tool_call(tc):
+    """Validate a single tool-call payload and return (name, args, tool_call_id) or None."""
+    if not isinstance(tc, dict) or "id" not in tc:
+        LOGGER.warning("Skipping malformed tool call (missing id or not a dict): %r", tc)
+        return None
+    func = tc.get("function")
+    if not isinstance(func, dict) or "name" not in func:
+        LOGGER.warning("Skipping malformed tool call (missing function/name): %r", tc)
+        return None
+    name = func["name"]
+    args = func.get("arguments", "{}")
+    return name, args, tc["id"]
+
+
 def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
+        extracted = _extract_tool_call(tc)
+        if extracted is None:
+            continue
+        name, args, tool_call_id = extracted
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
             "role": "tool",
-            "tool_call_id": tc["id"],
+            "tool_call_id": tool_call_id,
             "content": output,
         })
     return results
