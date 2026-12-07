@@ -317,6 +317,14 @@ class TestLoggingConfig(unittest.TestCase):
 # Config / dotenv
 # ---------------------------------------------------------------------------
 
+# load_dotenv reads the repository's .env; a fresh clone has neither it nor the key.
+_DOTENV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+
+
+@unittest.skipUnless(
+    os.environ.get("OPENROUTER_API_KEY") or os.path.exists(_DOTENV),
+    "needs OPENROUTER_API_KEY or a .env file",
+)
 class TestConfig(unittest.TestCase):
 
     def test_load_dotenv_sets_vars(self):
