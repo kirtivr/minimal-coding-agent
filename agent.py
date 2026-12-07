@@ -128,15 +128,20 @@ def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
-        LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
-        output = dispatch(name, args)
-        results.append({
-            "role": "tool",
-            "tool_call_id": tc["id"],
-            "content": output,
-        })
+        try:
+            name = tc["function"]["name"]
+            args = tc["function"].get("arguments", "{}")
+            LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
+            output = dispatch(name, args)
+            results.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": output,
+            })
+        except KeyError:
+            tool_call_id = tc.get("id")
+            LOGGER.warning("Skipping malformed tool call (id=%s): missing required key", tool_call_id)
+            continue
     return results
 
 

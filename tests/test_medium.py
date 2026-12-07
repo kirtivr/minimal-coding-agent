@@ -314,6 +314,47 @@ class TestLoggingConfig(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# process_tool_calls edge cases
+# ---------------------------------------------------------------------------
+
+class TestProcessToolCalls(unittest.TestCase):
+    """process_tool_calls should skip malformed payloads and continue valid ones."""
+
+    def test_process_tool_calls_skips_missing_function(self):
+        tool_calls = [{"id": "call_1"}]
+        with unittest.mock.patch("agent.dispatch") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+        self.assertEqual(result, [])
+        mock_dispatch.assert_not_called()
+
+    def test_process_tool_calls_skips_missing_name(self):
+        tool_calls = [{"id": "call_2", "function": {"arguments": "{}"}}]
+        with unittest.mock.patch("agent.dispatch") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+        self.assertEqual(result, [])
+        mock_dispatch.assert_not_called()
+
+    def test_process_tool_calls_mixed_valid_and_malformed(self):
+        tool_calls = [
+            {"id": "call_bad1"},  # missing function
+            {"id": "call_bad2", "function": {"arguments": "{}"}},  # missing name
+            {
+                "id": "call_good",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": "test.txt"}),
+                },
+            },
+        ]
+        with unittest.mock.patch("agent.dispatch", return_value="file content") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["role"], "tool")
+        self.assertEqual(result[0]["tool_call_id"], "call_good")
+        self.assertEqual(result[0]["content"], "file content")
+        mock_dispatch.assert_called_once_with("read_file", json.dumps({"path": "test.txt"}))
+
+# ---------------------------------------------------------------------------
 # Config / dotenv
 # ---------------------------------------------------------------------------
 
