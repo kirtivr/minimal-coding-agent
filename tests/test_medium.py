@@ -312,6 +312,97 @@ class TestLoggingConfig(unittest.TestCase):
             content = f.read()
         self.assertIn("🔧 read_file", content)
 
+    def test_process_tool_calls_skips_malformed_payload(self):
+        log_path = os.path.join(self.tmpdir, "agent-malformed.log")
+        setup_logging(log_file=log_path, log_level="INFO", console_enabled=False)
+
+        tool_calls = [
+            {
+                "id": "call_bad",
+                "function": {
+                    "arguments": json.dumps({"path": "sample.txt"}),
+                },
+            },
+            {
+                "id": "call_good",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": "sample.txt"}),
+                },
+            },
+        ]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output"):
+            result = process_tool_calls(tool_calls)
+
+        for handler in LOGGER.handlers:
+            if hasattr(handler, "flush"):
+                handler.flush()
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["content"], "tool output")
+        self.assertEqual(result[0]["tool_call_id"], "call_good")
+        with open(log_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("Skipping malformed tool call (id=call_bad)", content)
+
+    def test_process_tool_calls_skips_missing_function_dict(self):
+        log_path = os.path.join(self.tmpdir, "agent-missing-function.log")
+        setup_logging(log_file=log_path, log_level="INFO", console_enabled=False)
+
+        tool_calls = [
+            {
+                "id": "call_no_function",
+            },
+        ]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output"):
+            result = process_tool_calls(tool_calls)
+
+        for handler in LOGGER.handlers:
+            if hasattr(handler, "flush"):
+                handler.flush()
+
+        self.assertEqual(len(result), 0)
+        with open(log_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("Skipping malformed tool call (id=call_no_function)", content)
+
+    def test_process_tool_calls_processes_all_valid(self):
+        log_path = os.path.join(self.tmpdir, "agent-all-valid.log")
+        setup_logging(log_file=log_path, log_level="INFO", console_enabled=False)
+
+        tool_calls = [
+            {
+                "id": "call_1",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": "a.txt"}),
+                },
+            },
+            {
+                "id": "call_2",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": "b.txt"}),
+                },
+            },
+        ]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output"):
+            result = process_tool_calls(tool_calls)
+
+        for handler in LOGGER.handlers:
+            if hasattr(handler, "flush"):
+                handler.flush()
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["tool_call_id"], "call_1")
+        self.assertEqual(result[1]["tool_call_id"], "call_2")
+        with open(log_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertNotIn("Skipping malformed tool call", content)
+
 
 # ---------------------------------------------------------------------------
 # Config / dotenv

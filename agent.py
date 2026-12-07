@@ -128,8 +128,12 @@ def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
+        function_info = tc.get("function", {})
+        name = function_info.get("name")
+        if not name:
+            LOGGER.warning("Skipping malformed tool call (id=%s): missing function name.", tc.get("id"))
+            continue
+        args = function_info.get("arguments", "{}")
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
@@ -186,8 +190,12 @@ def agent_loop():
             tool_calls = msg.get("tool_calls")
             if tool_calls:
                 LOGGER.info("Processing %d tool call(s).", len(tool_calls))
-                tool_results = process_tool_calls(tool_calls)
-                messages.extend(tool_results)
+                try:
+                    tool_results = process_tool_calls(tool_calls)
+                    messages.extend(tool_results)
+                except Exception:
+                    LOGGER.exception("Tool call processing failed")
+                    break
                 continue  # Loop back for the model's next response
 
             # Text response — print and break to get next user input
