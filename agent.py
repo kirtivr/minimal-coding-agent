@@ -125,16 +125,29 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
 
 
 def process_tool_calls(tool_calls: list) -> list:
-    """Execute tool calls and return tool result messages."""
+    """Execute valid tool calls, skipping malformed entries, and return results."""
     results = []
     for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
+        # Validate every field before logging or executing this call.
+        if not isinstance(tc, dict):
+            continue
+        function = tc.get("function")
+        if not isinstance(function, dict):
+            continue
+        name = function.get("name")
+        tool_call_id = tc.get("id")
+        args = function.get("arguments", "{}")
+        if not isinstance(name, str) or not name:
+            continue
+        if not isinstance(tool_call_id, str) or not tool_call_id:
+            continue
+        if not isinstance(args, str):
+            continue
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
             "role": "tool",
-            "tool_call_id": tc["id"],
+            "tool_call_id": tool_call_id,
             "content": output,
         })
     return results

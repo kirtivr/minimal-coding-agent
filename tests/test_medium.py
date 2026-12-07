@@ -6,6 +6,7 @@ import sys
 import tempfile
 import shutil
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -37,6 +38,127 @@ class TestDispatchErrors(unittest.TestCase):
     def test_extra_args_ignored(self):
         result = dispatch("list_directory", json.dumps({"path": ".", "extra": "ignored"}))
         self.assertIn("agent.py", result)
+
+
+# ---------------------------------------------------------------------------
+# Tool-call payload validation
+# ---------------------------------------------------------------------------
+
+class TestProcessToolCalls(unittest.TestCase):
+    """Malformed entries must not interrupt or execute alongside valid calls."""
+
+    def test_missing_name_preserves_results_and_order(self):
+        valid_a = {
+            "id": "call_a",
+            "function": {"name": "read_file", "arguments": "{}"},
+        }
+        malformed = {"id": "bad", "function": {"arguments": "{}"}}
+        valid_b = {
+            "id": "call_b",
+            "function": {"name": "list_directory", "arguments": ""},
+        }
+        for entries in (
+            [valid_a, malformed, valid_b],
+            [malformed, valid_a, valid_b],
+            [valid_a, valid_b, malformed],
+        ):
+            with self.subTest(entries=entries):
+                with unittest.mock.patch(
+                    "agent.dispatch", side_effect=["output A", "output B"]
+                ) as mocked_dispatch:
+                    results = process_tool_calls(entries)
+                self.assertEqual(mocked_dispatch.call_args_list, [
+                    unittest.mock.call("read_file", "{}"),
+                    unittest.mock.call("list_directory", ""),
+                ])
+                self.assertEqual(results, [
+                    {"role": "tool", "tool_call_id": "call_a", "content": "output A"},
+                    {"role": "tool", "tool_call_id": "call_b", "content": "output B"},
+                ])
+
+    def test_empty_and_all_malformed_batches(self):
+        for entries in ([], [None, {}, {"id": "bad", "function": {}}]):
+            with self.subTest(entries=entries):
+                with unittest.mock.patch("agent.dispatch") as mocked_dispatch:
+                    self.assertEqual(process_tool_calls(entries), [])
+                mocked_dispatch.assert_not_called()
+
+    def test_malformed_fields_never_dispatch_or_log_execution(self):
+        malformed_entries = [
+            None, False, 42, "not a mapping", [],
+            {}, {"id": "bad"},
+            {"id": "bad", "function": {}},
+            {"function": {"name": "read_file", "arguments": "{}"}},
+        ]
+        for value in (None, False, 42, "function", []):
+            malformed_entries.append({"id": "bad", "function": value})
+        for value in (None, "", False, 42, [], {}):
+            malformed_entries.append({"id": "bad", "function": {"name": value}})
+            malformed_entries.append({"id": value, "function": {"name": "read_file"}})
+        for value in (None, False, 42, [], {}):
+            malformed_entries.append({
+                "id": "bad",
+                "function": {"name": "read_file", "arguments": value},
+            })
+        valid = {"id": "good", "function": {"name": "list_directory"}}
+        for malformed in malformed_entries:
+            with self.subTest(malformed=malformed):
+                with unittest.mock.patch("agent.dispatch", return_value="ok") as mocked_dispatch:
+                    with unittest.mock.patch.object(LOGGER, "info") as mocked_log:
+                        results = process_tool_calls([malformed, valid, malformed])
+                mocked_dispatch.assert_called_once_with("list_directory", "{}")
+                mocked_log.assert_called_once_with(
+                    "🔧 %s(%s%s)", "list_directory", "{}", ""
+                )
+                self.assertEqual(results, [
+                    {"role": "tool", "tool_call_id": "good", "content": "ok"},
+                ])
+
+    def test_arguments_and_content_pass_through_unchanged(self):
+        cases = [
+            ({"name": "list_directory"}, "{}"),
+            ({"name": "read_file", "arguments": ""}, ""),
+            ({"name": "read_file", "arguments": " {\"path\": \"sample.txt\"} "},
+             " {\"path\": \"sample.txt\"} "),
+            ({"name": "nonexistent_tool", "arguments": "{}"}, "{}"),
+            ({"name": "read_file", "arguments": "not json at all"}, "not json at all"),
+        ]
+        output = object()
+        for function, expected_args in cases:
+            with self.subTest(function=function):
+                with unittest.mock.patch("agent.dispatch", return_value=output) as mocked_dispatch:
+                    results = process_tool_calls([{"id": "call_1", "function": function}])
+                mocked_dispatch.assert_called_once_with(function["name"], expected_args)
+                self.assertEqual(results, [
+                    {"role": "tool", "tool_call_id": "call_1", "content": output},
+                ])
+                self.assertIs(results[0]["content"], output)
+
+    def test_dispatch_exception_propagates(self):
+        failure = KeyError("dispatch failure")
+        valid = {"id": "call_1", "function": {"name": "read_file"}}
+        with unittest.mock.patch("agent.dispatch", side_effect=failure) as mocked_dispatch:
+            with self.assertRaises(KeyError) as raised:
+                process_tool_calls([valid])
+        self.assertIs(raised.exception, failure)
+        mocked_dispatch.assert_called_once_with("read_file", "{}")
+
+    def test_execution_log_preserves_argument_truncation(self):
+        for args in ("", "x" * 80, "x" * 81):
+            with self.subTest(length=len(args)):
+                valid = {
+                    "id": "call_1",
+                    "function": {"name": "read_file", "arguments": args},
+                }
+                with unittest.mock.patch("agent.dispatch", return_value="ok") as mocked_dispatch:
+                    with self.assertLogs(LOGGER, level="INFO") as captured:
+                        process_tool_calls([valid])
+                mocked_dispatch.assert_called_once_with("read_file", args)
+                suffix = "..." if len(args) > 80 else ""
+                self.assertEqual(
+                    [record.getMessage() for record in captured.records],
+                    [f"🔧 read_file({args[:80]}{suffix})"],
+                )
 
 
 # ---------------------------------------------------------------------------
