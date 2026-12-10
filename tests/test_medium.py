@@ -312,6 +312,35 @@ class TestLoggingConfig(unittest.TestCase):
             content = f.read()
         self.assertIn("🔧 read_file", content)
 
+    def test_process_tool_calls_skips_malformed(self):
+        """Malformed tool calls should be skipped; valid ones still processed."""
+        log_path = os.path.join(self.tmpdir, "agent-malformed.log")
+        setup_logging(log_file=log_path, log_level="INFO", console_enabled=False)
+
+        tool_calls = [
+            "not_a_dict",
+            {"id": "call_1"},
+            {"id": "call_2", "function": {}},
+            {"id": "call_3", "function": {"name": "read_file", "arguments": json.dumps({"path": "sample.txt"})}},
+            {"function": {"name": "read_file", "arguments": json.dumps({"path": "other.txt"})}},
+        ]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output"):
+            result = process_tool_calls(tool_calls)
+
+        for handler in LOGGER.handlers:
+            if hasattr(handler, "flush"):
+                handler.flush()
+
+        # Only the single valid entry (call_3) should produce a result.
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_3")
+        self.assertEqual(result[0]["content"], "tool output")
+
+        with open(log_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("Skipping malformed tool call", content)
+
 
 # ---------------------------------------------------------------------------
 # Config / dotenv
