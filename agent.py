@@ -124,17 +124,84 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
     return data
 
 
+def _normalize_arguments(arguments) -> str:
+    """Return tool-call arguments as a JSON string suitable for dispatch."""
+    if isinstance(arguments, str):
+        return arguments
+    if arguments is None:
+        return "{}"
+    try:
+        return json.dumps(arguments)
+    except (TypeError, ValueError):
+        return "{}"
+
+
+def _prepare_tool_call(tc, index):
+    """Validate and normalize one tool-call entry.
+
+    Returns None when the entry should be skipped, a role=tool error-result
+    dict for an identifiable-but-malformed call, or a (call_id, name, args)
+    tuple for a valid call.
+    """
+    if not isinstance(tc, dict):
+        LOGGER.warning(
+            "Skipping malformed tool call at index %d: not an object.", index
+        )
+        return None
+    call_id = tc.get("id")
+    if not isinstance(call_id, str) or not call_id:
+        LOGGER.warning(
+            "Skipping malformed tool call at index %d: missing or invalid id.", index
+        )
+        return None
+    function = tc.get("function")
+    if not isinstance(function, dict):
+        LOGGER.warning(
+            "Malformed tool call %s at index %d: missing function.", call_id, index
+        )
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": "Error: Malformed tool call: missing function definition.",
+        }
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        LOGGER.warning(
+            "Malformed tool call %s at index %d: missing or invalid function name.",
+            call_id,
+            index,
+        )
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": "Error: Malformed tool call: missing or invalid function name.",
+        }
+    args = _normalize_arguments(function.get("arguments", "{}"))
+    return call_id, name, args
+
+
 def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
-    for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
+    if not isinstance(tool_calls, list):
+        LOGGER.warning(
+            "Ignoring malformed tool_calls payload of type %s.",
+            type(tool_calls).__name__,
+        )
+        return results
+    for index, tc in enumerate(tool_calls):
+        prepared = _prepare_tool_call(tc, index)
+        if prepared is None:
+            continue
+        if isinstance(prepared, dict):
+            results.append(prepared)
+            continue
+        call_id, name, args = prepared
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
             "role": "tool",
-            "tool_call_id": tc["id"],
+            "tool_call_id": call_id,
             "content": output,
         })
     return results

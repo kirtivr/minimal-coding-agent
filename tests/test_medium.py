@@ -6,6 +6,7 @@ import sys
 import tempfile
 import shutil
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -311,6 +312,132 @@ class TestLoggingConfig(unittest.TestCase):
         with open(log_path, "r", encoding="utf-8") as f:
             content = f.read()
         self.assertIn("🔧 read_file", content)
+
+
+# ---------------------------------------------------------------------------
+# process_tool_calls malformed payload handling
+# ---------------------------------------------------------------------------
+
+class TestProcessToolCallsMalformed(unittest.TestCase):
+    """Malformed tool-call entries must be tolerated, not crash the agent."""
+
+    def _run(self, tool_calls, return_value="tool output"):
+        with unittest.mock.patch("agent.dispatch", return_value=return_value) as mock_dispatch:
+            results = process_tool_calls(tool_calls)
+        return results, mock_dispatch
+
+    def test_well_formed_call_unchanged(self):
+        arguments = json.dumps({"path": "sample.txt"})
+        tool_calls = [{
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": arguments},
+        }]
+
+        results, mock_dispatch = self._run(tool_calls)
+
+        mock_dispatch.assert_called_once_with("read_file", arguments)
+        self.assertEqual(results, [{
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "tool output",
+        }])
+
+    def test_non_dict_entries_skipped(self):
+        results, mock_dispatch = self._run(["not-a-dict", 42, None])
+
+        self.assertEqual(results, [])
+        mock_dispatch.assert_not_called()
+
+    def test_entry_without_id_skipped(self):
+        tool_calls = [{"function": {"name": "read_file", "arguments": "{}"}}]
+
+        results, mock_dispatch = self._run(tool_calls)
+
+        self.assertEqual(results, [])
+        mock_dispatch.assert_not_called()
+
+    def test_entry_without_function_returns_error_result(self):
+        results, mock_dispatch = self._run([{"id": "call_1"}])
+
+        mock_dispatch.assert_not_called()
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["role"], "tool")
+        self.assertEqual(results[0]["tool_call_id"], "call_1")
+        self.assertIn("Error", results[0]["content"])
+
+    def test_non_mapping_function_returns_error_result(self):
+        results, mock_dispatch = self._run([{"id": "call_1", "function": "read_file"}])
+
+        mock_dispatch.assert_not_called()
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["tool_call_id"], "call_1")
+        self.assertIn("Error", results[0]["content"])
+
+    def test_missing_or_empty_name_returns_error_result(self):
+        for function in ({}, {"name": ""}, {"name": None}, {"name": 7}):
+            with self.subTest(function=function):
+                results, mock_dispatch = self._run([
+                    {"id": "call_1", "function": function},
+                ])
+
+                mock_dispatch.assert_not_called()
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["tool_call_id"], "call_1")
+                self.assertIn("Error", results[0]["content"])
+
+    def test_null_arguments_normalized_to_empty_object(self):
+        tool_calls = [{
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": None},
+        }]
+
+        results, mock_dispatch = self._run(tool_calls)
+
+        mock_dispatch.assert_called_once_with("read_file", "{}")
+        self.assertEqual(results[0]["content"], "tool output")
+
+    def test_object_arguments_serialized(self):
+        arguments = {"path": "sample.txt"}
+        tool_calls = [{
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": arguments},
+        }]
+
+        results, mock_dispatch = self._run(tool_calls)
+
+        mock_dispatch.assert_called_once_with("read_file", json.dumps(arguments))
+        self.assertEqual(results[0]["content"], "tool output")
+
+    def test_mixed_batch_executes_valid_calls(self):
+        tool_calls = [
+            {"id": "call_1", "function": {"name": "read_file", "arguments": "{}"}},
+            "not-a-dict",
+            {"id": "call_2"},
+            {"id": "call_3", "function": {"name": "list_directory", "arguments": "{}"}},
+        ]
+
+        results, mock_dispatch = self._run(tool_calls)
+
+        self.assertEqual(mock_dispatch.call_count, 2)
+        self.assertEqual(
+            [call.args[0] for call in mock_dispatch.call_args_list],
+            ["read_file", "list_directory"],
+        )
+        self.assertEqual(
+            [result["tool_call_id"] for result in results],
+            ["call_1", "call_2", "call_3"],
+        )
+        self.assertEqual(results[0]["content"], "tool output")
+        self.assertIn("Error", results[1]["content"])
+        self.assertEqual(results[2]["content"], "tool output")
+
+    def test_non_list_payload_returns_empty_list(self):
+        for payload in (None, {}, "tool_calls", 42):
+            with self.subTest(payload=payload):
+                results, mock_dispatch = self._run(payload)
+
+                self.assertEqual(results, [])
+                mock_dispatch.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
