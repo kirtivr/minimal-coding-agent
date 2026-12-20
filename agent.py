@@ -136,6 +136,50 @@ def _normalize_arguments(arguments) -> str:
         return "{}"
 
 
+def _prepare_tool_call(tc, index):
+    """Validate and normalize one tool-call entry.
+
+    Returns None when the entry should be skipped, a role=tool error-result
+    dict for an identifiable-but-malformed call, or a (call_id, name, args)
+    tuple for a valid call.
+    """
+    if not isinstance(tc, dict):
+        LOGGER.warning(
+            "Skipping malformed tool call at index %d: not an object.", index
+        )
+        return None
+    call_id = tc.get("id")
+    if not isinstance(call_id, str) or not call_id:
+        LOGGER.warning(
+            "Skipping malformed tool call at index %d: missing or invalid id.", index
+        )
+        return None
+    function = tc.get("function")
+    if not isinstance(function, dict):
+        LOGGER.warning(
+            "Malformed tool call %s at index %d: missing function.", call_id, index
+        )
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": "Error: Malformed tool call: missing function definition.",
+        }
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        LOGGER.warning(
+            "Malformed tool call %s at index %d: missing or invalid function name.",
+            call_id,
+            index,
+        )
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": "Error: Malformed tool call: missing or invalid function name.",
+        }
+    args = _normalize_arguments(function.get("arguments", "{}"))
+    return call_id, name, args
+
+
 def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
@@ -146,42 +190,13 @@ def process_tool_calls(tool_calls: list) -> list:
         )
         return results
     for index, tc in enumerate(tool_calls):
-        if not isinstance(tc, dict):
-            LOGGER.warning(
-                "Skipping malformed tool call at index %d: not an object.", index
-            )
+        prepared = _prepare_tool_call(tc, index)
+        if prepared is None:
             continue
-        call_id = tc.get("id")
-        if not isinstance(call_id, str) or not call_id:
-            LOGGER.warning(
-                "Skipping malformed tool call at index %d: missing or invalid id.", index
-            )
+        if isinstance(prepared, dict):
+            results.append(prepared)
             continue
-        function = tc.get("function")
-        if not isinstance(function, dict):
-            LOGGER.warning(
-                "Malformed tool call %s at index %d: missing function.", call_id, index
-            )
-            results.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": "Error: Malformed tool call: missing function definition.",
-            })
-            continue
-        name = function.get("name")
-        if not isinstance(name, str) or not name:
-            LOGGER.warning(
-                "Malformed tool call %s at index %d: missing or invalid function name.",
-                call_id,
-                index,
-            )
-            results.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": "Error: Malformed tool call: missing or invalid function name.",
-            })
-            continue
-        args = _normalize_arguments(function.get("arguments", "{}"))
+        call_id, name, args = prepared
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
