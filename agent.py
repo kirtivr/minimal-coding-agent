@@ -125,16 +125,72 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
 
 
 def process_tool_calls(tool_calls: list) -> list:
-    """Execute tool calls and return tool result messages."""
+    """Execute tool calls and return tool result messages.
+
+    Malformed tool-call payloads are skipped so a single bad entry cannot abort
+    the batch; valid calls in the same response still run.
+    """
     results = []
-    for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
+
+    def record_error(call_id, reason):
+        """Answer a skipped call so its tool_call id is not left dangling."""
+        if call_id:
+            results.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": f"Error: {reason}",
+            })
+
+    for index, tc in enumerate(tool_calls):
+        if not isinstance(tc, dict):
+            LOGGER.warning(
+                "Skipping malformed tool call at index %d: expected an object, got %s.",
+                index,
+                type(tc).__name__,
+            )
+            continue
+
+        call_id = tc.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            call_id = None
+        label = call_id or f"index {index}"
+
+        if call_id is None:
+            LOGGER.warning(
+                "Skipping malformed tool call at index %d: missing or invalid 'id'.",
+                index,
+            )
+            continue
+
+        function = tc.get("function")
+        if not isinstance(function, dict):
+            reason = "missing or invalid 'function' object"
+            LOGGER.warning("Skipping malformed tool call %s: %s.", label, reason)
+            record_error(call_id, reason)
+            continue
+
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            reason = "missing or invalid function name"
+            LOGGER.warning("Skipping malformed tool call %s: %s.", label, reason)
+            record_error(call_id, reason)
+            continue
+
+        args = function.get("arguments", "{}")
+        if args is None:
+            args = "{}"
+        if not isinstance(args, str):
+            # dispatch() calls json.loads, which raises TypeError on non-strings.
+            reason = "function arguments must be a JSON string"
+            LOGGER.warning("Skipping malformed tool call %s: %s.", label, reason)
+            record_error(call_id, reason)
+            continue
+
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
             "role": "tool",
-            "tool_call_id": tc["id"],
+            "tool_call_id": call_id,
             "content": output,
         })
     return results
@@ -185,8 +241,15 @@ def agent_loop():
             # Check for tool calls
             tool_calls = msg.get("tool_calls")
             if tool_calls:
-                LOGGER.info("Processing %d tool call(s).", len(tool_calls))
-                tool_results = process_tool_calls(tool_calls)
+                try:
+                    LOGGER.info("Processing %d tool call(s).", len(tool_calls))
+                    tool_results = process_tool_calls(tool_calls)
+                except Exception as e:
+                    LOGGER.exception("Tool call processing failed")
+                    # Drop the assistant message so history holds no unanswered tool_call ids.
+                    messages.pop()
+                    print(f"\nError: {e}")
+                    break
                 messages.extend(tool_results)
                 continue  # Loop back for the model's next response
 

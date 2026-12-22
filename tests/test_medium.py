@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sandbox import run_command
 from tools import dispatch
-from agent import load_dotenv, get_config, setup_logging, LOGGER, process_tool_calls
+from agent import load_dotenv, get_config, setup_logging, LOGGER, process_tool_calls, agent_loop
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +311,152 @@ class TestLoggingConfig(unittest.TestCase):
         with open(log_path, "r", encoding="utf-8") as f:
             content = f.read()
         self.assertIn("🔧 read_file", content)
+
+
+# ---------------------------------------------------------------------------
+# Malformed tool-call payloads
+# ---------------------------------------------------------------------------
+
+class TestProcessToolCallsMalformed(unittest.TestCase):
+    """Malformed tool-call payloads are skipped without aborting the batch."""
+
+    @staticmethod
+    def _call(call_id="call_valid", function=None):
+        """Build a tool-call envelope, omitting keys passed as None."""
+        call = {}
+        if call_id is not None:
+            call["id"] = call_id
+        if function is not None:
+            call["function"] = function
+        return call
+
+    def test_non_dict_entry_skipped_alongside_valid_call(self):
+        tool_calls = [
+            "not a tool call",
+            self._call(function={"name": "read_file", "arguments": json.dumps({"path": "sample.txt"})}),
+        ]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+
+        self.assertEqual(mock_dispatch.call_count, 1)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_valid")
+        self.assertEqual(result[0]["content"], "tool output")
+
+    def test_missing_function_records_error_message(self):
+        tool_calls = [self._call(call_id="call_no_function")]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+
+        mock_dispatch.assert_not_called()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_no_function")
+        self.assertTrue(result[0]["content"].startswith("Error:"))
+
+    def test_non_dict_function_records_error_message(self):
+        tool_calls = [self._call(call_id="call_bad_function", function="read_file")]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+
+        mock_dispatch.assert_not_called()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_bad_function")
+        self.assertTrue(result[0]["content"].startswith("Error:"))
+
+    def test_missing_name_records_error_message(self):
+        tool_calls = [self._call(call_id="call_no_name", function={"arguments": "{}"})]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+
+        mock_dispatch.assert_not_called()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_no_name")
+        self.assertTrue(result[0]["content"].startswith("Error:"))
+
+    def test_non_string_arguments_records_error_message(self):
+        tool_calls = [self._call(
+            call_id="call_bad_args",
+            function={"name": "read_file", "arguments": {"path": "sample.txt"}},
+        )]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+
+        mock_dispatch.assert_not_called()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_bad_args")
+        self.assertTrue(result[0]["content"].startswith("Error:"))
+
+    def test_null_arguments_dispatched_with_empty_object(self):
+        tool_calls = [self._call(
+            call_id="call_null_args",
+            function={"name": "read_file", "arguments": None},
+        )]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+
+        mock_dispatch.assert_called_once_with("read_file", "{}")
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_null_args")
+        self.assertEqual(result[0]["content"], "tool output")
+
+    def test_missing_id_skipped_without_result_message(self):
+        tool_calls = [self._call(
+            call_id=None,
+            function={"name": "read_file", "arguments": "{}"},
+        )]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+
+        mock_dispatch.assert_not_called()
+        self.assertEqual(result, [])
+
+    def test_mixed_batch_preserves_order_and_message_shape(self):
+        tool_calls = [
+            self._call(call_id="call_first", function={"name": "read_file", "arguments": "{}"}),
+            self._call(call_id="call_broken"),
+            self._call(call_id="call_last", function={"name": "list_directory", "arguments": "{}"}),
+        ]
+
+        with unittest.mock.patch("agent.dispatch", return_value="tool output"):
+            result = process_tool_calls(tool_calls)
+
+        self.assertEqual(
+            [message["tool_call_id"] for message in result],
+            ["call_first", "call_broken", "call_last"],
+        )
+        for message in result:
+            self.assertEqual(message["role"], "tool")
+            self.assertIsInstance(message["tool_call_id"], str)
+        self.assertEqual(result[0]["content"], "tool output")
+        self.assertTrue(result[1]["content"].startswith("Error:"))
+        self.assertEqual(result[2]["content"], "tool output")
+
+    def test_agent_loop_survives_tool_call_failure(self):
+        message = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [self._call(function={"name": "read_file", "arguments": "{}"})],
+        }
+
+        with unittest.mock.patch("agent.get_config", return_value=("test-key", "test-model")), \
+                unittest.mock.patch("builtins.input", side_effect=["hello", "/quit"]), \
+                unittest.mock.patch(
+                    "agent.call_openrouter",
+                    return_value={"choices": [{"message": message}]},
+                ), \
+                unittest.mock.patch(
+                    "agent.process_tool_calls",
+                    side_effect=RuntimeError("boom"),
+                ):
+            # A failing tool-call batch must not escape agent_loop.
+            self.assertIsNone(agent_loop())
 
 
 # ---------------------------------------------------------------------------
