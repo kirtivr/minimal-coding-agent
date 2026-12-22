@@ -128,13 +128,19 @@ def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
+        try:
+            function = tc["function"]
+            name = function["name"]
+            tool_call_id = tc["id"]
+        except KeyError as e:
+            LOGGER.warning("Skipping tool call: missing required field %s", e.args[0])
+            continue
+        args = function.get("arguments", "{}")
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
         results.append({
             "role": "tool",
-            "tool_call_id": tc["id"],
+            "tool_call_id": tool_call_id,
             "content": output,
         })
     return results
