@@ -124,17 +124,26 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
     return data
 
 
+def _extract_tool_call_fields(tc):
+    """Extract required fields, warning and returning None if a key is missing."""
+    try:
+        function = tc["function"]
+        name = function["name"]
+        tool_call_id = tc["id"]
+    except KeyError as e:
+        LOGGER.warning("Skipping tool call: missing required field %s", e.args[0])
+        return None
+    return function, name, tool_call_id
+
+
 def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
-        try:
-            function = tc["function"]
-            name = function["name"]
-            tool_call_id = tc["id"]
-        except KeyError as e:
-            LOGGER.warning("Skipping tool call: missing required field %s", e.args[0])
+        fields = _extract_tool_call_fields(tc)
+        if fields is None:
             continue
+        function, name, tool_call_id = fields
         args = function.get("arguments", "{}")
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
         output = dispatch(name, args)
