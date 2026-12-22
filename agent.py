@@ -124,19 +124,81 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
     return data
 
 
-def process_tool_calls(tool_calls: list) -> list:
-    """Execute tool calls and return tool result messages."""
-    results = []
-    for tc in tool_calls:
-        name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
-        LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
-        output = dispatch(name, args)
-        results.append({
+def _process_tool_call(tc, index):
+    """Return one tool result, or None when the entry has no usable id."""
+    if not isinstance(tc, dict):
+        LOGGER.warning(
+            "Skipping malformed tool call at index %d: expected an object, got %s.",
+            index,
+            type(tc).__name__,
+        )
+        return None
+
+    call_id = tc.get("id")
+    if not isinstance(call_id, str) or not call_id:
+        call_id = None
+    label = call_id or f"index {index}"
+
+    if call_id is None:
+        LOGGER.warning(
+            "Skipping malformed tool call at index %d: missing or invalid 'id'.",
+            index,
+        )
+        return None
+
+    function = tc.get("function")
+    if not isinstance(function, dict):
+        reason = "missing or invalid 'function' object"
+        LOGGER.warning("Skipping malformed tool call %s: %s.", label, reason)
+        return {
             "role": "tool",
-            "tool_call_id": tc["id"],
-            "content": output,
-        })
+            "tool_call_id": call_id,
+            "content": f"Error: {reason}",
+        }
+
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        reason = "missing or invalid function name"
+        LOGGER.warning("Skipping malformed tool call %s: %s.", label, reason)
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": f"Error: {reason}",
+        }
+
+    args = function.get("arguments", "{}")
+    if args is None:
+        args = "{}"
+    if not isinstance(args, str):
+        # dispatch() calls json.loads, which raises TypeError on non-strings.
+        reason = "function arguments must be a JSON string"
+        LOGGER.warning("Skipping malformed tool call %s: %s.", label, reason)
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": f"Error: {reason}",
+        }
+
+    LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
+    output = dispatch(name, args)
+    return {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": output,
+    }
+
+
+def process_tool_calls(tool_calls: list) -> list:
+    """Execute tool calls and return tool result messages.
+
+    Malformed tool-call payloads are skipped so a single bad entry cannot abort
+    the batch; valid calls in the same response still run.
+    """
+    results = []
+    for index, tc in enumerate(tool_calls):
+        result = _process_tool_call(tc, index)
+        if result is not None:
+            results.append(result)
     return results
 
 
@@ -185,8 +247,15 @@ def agent_loop():
             # Check for tool calls
             tool_calls = msg.get("tool_calls")
             if tool_calls:
-                LOGGER.info("Processing %d tool call(s).", len(tool_calls))
-                tool_results = process_tool_calls(tool_calls)
+                try:
+                    LOGGER.info("Processing %d tool call(s).", len(tool_calls))
+                    tool_results = process_tool_calls(tool_calls)
+                except Exception as e:
+                    LOGGER.exception("Tool call processing failed")
+                    # Drop the assistant message so history holds no unanswered tool_call ids.
+                    messages.pop()
+                    print(f"\nError: {e}")
+                    break
                 messages.extend(tool_results)
                 continue  # Loop back for the model's next response
 
