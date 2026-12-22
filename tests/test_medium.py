@@ -6,6 +6,7 @@ import sys
 import tempfile
 import shutil
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -38,6 +39,87 @@ class TestDispatchErrors(unittest.TestCase):
         result = dispatch("list_directory", json.dumps({"path": ".", "extra": "ignored"}))
         self.assertIn("agent.py", result)
 
+    def test_json_list_arguments(self):
+        result = dispatch("read_file", json.dumps(["a", "b"]))
+        self.assertIsInstance(result, str)
+        self.assertIn("Error", result)
+
+    def test_scalar_arguments(self):
+        result = dispatch("read_file", json.dumps(42))
+        self.assertIsInstance(result, str)
+        self.assertIn("Error", result)
+
+
+# ---------------------------------------------------------------------------
+# process_tool_calls malformed payloads
+# ---------------------------------------------------------------------------
+
+class TestProcessToolCallsMalformed(unittest.TestCase):
+    """process_tool_calls should skip malformed payloads without raising."""
+
+    def _process(self, tool_calls):
+        with mock.patch("agent.dispatch", return_value="tool output") as mock_dispatch:
+            result = process_tool_calls(tool_calls)
+        return result, mock_dispatch
+
+    def test_missing_function(self):
+        result, mock_dispatch = self._process([{"id": "call_1"}])
+        self.assertEqual(result, [])
+        mock_dispatch.assert_not_called()
+
+    def test_non_dict_function(self):
+        result, mock_dispatch = self._process([{"id": "call_1", "function": "read_file"}])
+        self.assertEqual(result, [])
+        mock_dispatch.assert_not_called()
+
+    def test_missing_id(self):
+        result, mock_dispatch = self._process([{
+            "function": {"name": "read_file", "arguments": json.dumps({"path": "x"})},
+        }])
+        self.assertEqual(result, [])
+        mock_dispatch.assert_not_called()
+
+    def test_arguments_dict(self):
+        result, mock_dispatch = self._process([{
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": {"path": "x"}},
+        }])
+        self.assertEqual(result, [])
+        mock_dispatch.assert_not_called()
+
+    def test_arguments_none_defaults_to_empty(self):
+        # A null arguments value is treated as empty arguments, not a crash.
+        result, mock_dispatch = self._process([{
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": None},
+        }])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_1")
+        mock_dispatch.assert_called_once_with("read_file", "{}")
+
+    def test_arguments_json_list_returns_error(self):
+        # A JSON list is still a string, so it reaches dispatch, which rejects it.
+        tool_calls = [{
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": json.dumps(["a", "b"])},
+        }]
+        result = process_tool_calls(tool_calls)
+        self.assertEqual(len(result), 1)
+        self.assertIn("Error", result[0]["content"])
+
+    def test_mixed_batch_skips_malformed_and_runs_valid(self):
+        tool_calls = [
+            {"id": "bad", "function": "not-a-dict"},
+            {
+                "id": "call_ok",
+                "function": {"name": "read_file", "arguments": json.dumps({"path": "sample.txt"})},
+            },
+        ]
+        result, mock_dispatch = self._process(tool_calls)
+        self.assertEqual(mock_dispatch.call_count, 1)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["tool_call_id"], "call_ok")
+        self.assertEqual(result[0]["content"], "tool output")
 
 # ---------------------------------------------------------------------------
 # read_file edge cases
