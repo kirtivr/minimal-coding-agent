@@ -124,14 +124,40 @@ def call_openrouter(messages: list, tools: list, api_key: str, model: str) -> di
     return data
 
 
+def _is_valid_tool_call(tc) -> bool:
+    """Return True when a tool-call payload has the fields process_tool_calls needs."""
+    if not isinstance(tc, dict):
+        return False
+    function = tc.get("function")
+    if not isinstance(function, dict):
+        return False
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        return False
+    arguments = function.get("arguments")
+    if arguments is not None and not isinstance(arguments, str):
+        return False
+    tool_call_id = tc.get("id")
+    if not isinstance(tool_call_id, str) or not tool_call_id:
+        return False
+    return True
+
+
 def process_tool_calls(tool_calls: list) -> list:
     """Execute tool calls and return tool result messages."""
     results = []
     for tc in tool_calls:
+        if not _is_valid_tool_call(tc):
+            LOGGER.warning("Skipping malformed tool call: %r", tc)
+            continue
         name = tc["function"]["name"]
-        args = tc["function"].get("arguments", "{}")
+        args = tc["function"].get("arguments") or "{}"
         LOGGER.info("🔧 %s(%s%s)", name, args[:80], "..." if len(args) > 80 else "")
-        output = dispatch(name, args)
+        try:
+            output = dispatch(name, args)
+        except Exception as e:
+            LOGGER.exception("Tool call %s failed", name)
+            output = f"Error: {e}"
         results.append({
             "role": "tool",
             "tool_call_id": tc["id"],

@@ -214,13 +214,19 @@ def dispatch(name: str, args_json: str) -> str:
     """Dispatch a tool call by name, parsing the JSON arguments."""
     try:
         args = json.loads(args_json) if args_json else {}
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, TypeError):
+        return f"Error: Invalid JSON arguments: {args_json}"
+
+    # Tool arguments must be a JSON object; a list or scalar cannot be dispatched.
+    if not isinstance(args, dict):
         return f"Error: Invalid JSON arguments: {args_json}"
 
     try:
         return _dispatch(name, args)
     except KeyError as e:
         return f"Error: Missing required argument {e} for tool '{name}'"
+    except TypeError as e:
+        return f"Error: Invalid arguments for tool '{name}': {e}"
 
 
 def _dispatch(name: str, args: dict) -> str:
