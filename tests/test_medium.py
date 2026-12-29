@@ -1,17 +1,19 @@
 """Medium tests — edge cases, error handling, and combined tool workflows."""
 
+from copy import deepcopy
 import json
 import os
 import sys
 import tempfile
 import shutil
 import unittest
+from unittest.mock import call, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sandbox import run_command
 from tools import dispatch
-from agent import load_dotenv, get_config, setup_logging, LOGGER, process_tool_calls
+from agent import agent_loop, load_dotenv, get_config, setup_logging, LOGGER, process_tool_calls
 
 
 # ---------------------------------------------------------------------------
@@ -37,6 +39,154 @@ class TestDispatchErrors(unittest.TestCase):
     def test_extra_args_ignored(self):
         result = dispatch("list_directory", json.dumps({"path": ".", "extra": "ignored"}))
         self.assertIn("agent.py", result)
+
+
+# ---------------------------------------------------------------------------
+# Tool-call envelope validation / history integration
+# ---------------------------------------------------------------------------
+
+class TestProcessToolCalls(unittest.TestCase):
+    """Malformed entries must not interrupt valid neighboring calls."""
+
+    def test_missing_name_between_valid_calls(self):
+        tool_calls = [
+            {"id": "first", "function": {"name": "read_file", "arguments": "first args"}},
+            {"id": "bad", "function": {"arguments": "{}"}},
+            {"id": "last", "function": {"name": "list_directory", "arguments": "last args"}},
+        ]
+        with patch("agent.dispatch", side_effect=["first output", "last output"]) as mocked:
+            results = process_tool_calls(tool_calls)
+        self.assertEqual(mocked.call_args_list, [
+            call("read_file", "first args"),
+            call("list_directory", "last args"),
+        ])
+        self.assertEqual(results, [
+            {"role": "tool", "tool_call_id": "first", "content": "first output"},
+            {"role": "tool", "tool_call_id": "last", "content": "last output"},
+        ])
+
+    def test_malformed_entries_at_each_batch_position(self):
+        malformed = [
+            None, False, 42, "entry", [],
+            {}, {"id": "bad"},
+            {"id": "bad", "function": {}},
+            {"function": {"name": "read_file"}},
+        ]
+        for value in (None, False, 42, "", "function", []):
+            malformed.append({"id": "bad", "function": value})
+        for value in (None, False, 42, "", [], {}):
+            malformed.append({"id": "bad", "function": {"name": value}})
+            malformed.append({"id": value, "function": {"name": "read_file"}})
+        for value in (None, False, 42, [], {}):
+            malformed.append({
+                "id": "bad",
+                "function": {"name": "read_file", "arguments": value},
+            })
+        valid = [
+            {"id": "first", "function": {"name": "read_file", "arguments": "first args"}},
+            {"id": "last", "function": {"name": "list_directory", "arguments": "last args"}},
+        ]
+        for entry in malformed:
+            for position in range(3):
+                with self.subTest(entry=entry, position=position):
+                    batch = valid[:position] + [entry] + valid[position:]
+                    with patch("agent.dispatch", side_effect=["one", "two"]) as mocked:
+                        results = process_tool_calls(batch)
+                    self.assertEqual(mocked.call_args_list, [
+                        call("read_file", "first args"),
+                        call("list_directory", "last args"),
+                    ])
+                    self.assertEqual(results, [
+                        {"role": "tool", "tool_call_id": "first", "content": "one"},
+                        {"role": "tool", "tool_call_id": "last", "content": "two"},
+                    ])
+        for batch in ([], malformed):
+            with self.subTest(batch=batch):
+                with patch("agent.dispatch") as mocked:
+                    self.assertEqual(process_tool_calls(batch), [])
+                mocked.assert_not_called()
+
+    def test_argument_defaults_and_supplied_strings_are_preserved(self):
+        tool_calls = [
+            {"id": "default", "function": {"name": "list_directory"}},
+            {"id": "empty", "function": {"name": "read_file", "arguments": ""}},
+            {"id": "supplied", "function": {"name": "read_file", "arguments": "  {}  "}},
+        ]
+        with patch("agent.dispatch", side_effect=["one", "two", "three"]) as mocked:
+            results = process_tool_calls(tool_calls)
+        self.assertEqual(mocked.call_args_list, [
+            call("list_directory", "{}"),
+            call("read_file", ""),
+            call("read_file", "  {}  "),
+        ])
+        self.assertEqual(results, [
+            {"role": "tool", "tool_call_id": "default", "content": "one"},
+            {"role": "tool", "tool_call_id": "empty", "content": "two"},
+            {"role": "tool", "tool_call_id": "supplied", "content": "three"},
+        ])
+
+    def test_real_dispatch_error_results_are_preserved(self):
+        cases = [
+            ("read_file", "not json at all", "Error: Invalid JSON arguments: not json at all"),
+            ("nonexistent_tool", "{}", "Error: Unknown tool 'nonexistent_tool'"),
+        ]
+        for name, arguments, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(dispatch(name, arguments), expected)
+                self.assertEqual(process_tool_calls([{
+                    "id": "error",
+                    "function": {"name": name, "arguments": arguments},
+                }]), [{"role": "tool", "tool_call_id": "error", "content": expected}])
+
+    def test_unexpected_dispatch_exception_propagates(self):
+        failure = RuntimeError("unexpected dispatch failure")
+        with patch("agent.dispatch", side_effect=failure) as mocked:
+            with self.assertRaises(RuntimeError) as raised:
+                process_tool_calls([{"id": "valid", "function": {"name": "read_file"}}])
+        self.assertIs(raised.exception, failure)
+        mocked.assert_called_once_with("read_file", "{}")
+
+
+class TestAgentLoopToolHistory(unittest.TestCase):
+    def test_mixed_batch_results_reach_next_api_call(self):
+        assistant = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "first", "function": {"name": "read_file", "arguments": "first args"}},
+                {"id": "bad", "function": {"arguments": "{}"}},
+                {"id": "last", "function": {"name": "list_directory", "arguments": "last args"}},
+            ],
+        }
+        original_assistant = deepcopy(assistant)
+        responses = [
+            {"choices": [{"message": assistant}]},
+            {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
+        ]
+        histories = []
+
+        def respond(messages, tools, api_key, model):
+            histories.append(deepcopy(messages))
+            return responses[len(histories) - 1]
+
+        with patch("agent.get_config", return_value=("test-key", "test-model")), \
+                patch("builtins.input", side_effect=["Run tools", "/quit"]), \
+                patch("builtins.print"), \
+                patch("agent.LOGGER"), \
+                patch("agent.call_openrouter", side_effect=respond) as api, \
+                patch("agent.dispatch", side_effect=["one", "two"]) as mocked:
+            agent_loop()
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(mocked.call_args_list, [
+            call("read_file", "first args"),
+            call("list_directory", "last args"),
+        ])
+        self.assertEqual(histories[1], histories[0] + [
+            original_assistant,
+            {"role": "tool", "tool_call_id": "first", "content": "one"},
+            {"role": "tool", "tool_call_id": "last", "content": "two"},
+        ])
+        self.assertEqual(assistant, original_assistant)
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +450,7 @@ class TestLoggingConfig(unittest.TestCase):
             },
         }]
 
-        with unittest.mock.patch("agent.dispatch", return_value="tool output"):
+        with patch("agent.dispatch", return_value="tool output"):
             result = process_tool_calls(tool_calls)
 
         for handler in LOGGER.handlers:
